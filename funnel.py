@@ -93,6 +93,27 @@ def bare_nudge_allowed(sn, now):
                    and 0 <= now - r.get('at', 0) < clarify.REPEAT_WINDOW for r in rows)
 
 
+_QUESTION_RX = re.compile(r"\?\s*$|^\W*question\b", re.I | re.M)
+
+
+def the_question(ask, limit=500):
+    """The part of a session's message that is the actual ask.
+
+    A NEEDS-INPUT message is often a long status report with the question in its last
+    paragraph. Cutting the head of it shows the report and drops the question, so the
+    operator is paged without the one thing she has to answer. Prefer the last paragraph
+    that asks something; fall back to the head.
+    """
+    text = (ask or "").strip()
+    paras = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+    paras = [p for p in paras if not re.fullmatch(r"(NEEDS-INPUT|DONE)-\S+", p)]
+    asking = [p for p in paras if _QUESTION_RX.search(p)]
+    pick = asking[-1] if asking else (paras[0] if paras else "")
+    if len(pick) > limit:
+        pick = pick[: limit - 1].rstrip() + "…"
+    return pick
+
+
 def route(sn, match, *, ask="", evidence=None, state=None, nudges=None, stopped=0, dispatch=None, path=None,
           manager_owns=False, now=None):
     """Decide one event. Pure apart from `dispatch` (delivering a grounded answer) and the ledger."""
@@ -159,7 +180,7 @@ def route(sn, match, *, ask="", evidence=None, state=None, nudges=None, stopped=
             escalation.record_attempt(sn, "", "NEEDS-INPUT", "answer", text, grounded=True,
                                       cite=detail.get("cite"), delivered="LANDED")
             return Action("handled", note="answered from %s" % detail.get("cite"))
-        shown = ask.strip()[:500] or "(the session gave no words with its request)"
+        shown = the_question(ask) or "(the session gave no words with its request)"
         body = ("%s is waiting on a decision the registered goals do not cover: %s Recommendation: reply in "
                 "one line; the answer goes to the session. Default: it stays parked." % (sn, shown)
                 if reason == "clarification_ungrounded"
