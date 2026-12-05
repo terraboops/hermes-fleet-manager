@@ -5,6 +5,13 @@ All notable changes to **hermes-fleet-manager**.
 ## [Unreleased]
 
 ### Added
+- **`fleet_model.py`: switch one session's model between turns.** `set <session> <opus|sonnet|haiku>`
+  types `/model` only into a session idle at an empty prompt, waits for Claude Code's confirmation, and
+  puts the profile's saved default model back so later sessions do not inherit the switch. It refuses a
+  no-op and a second switch inside `--min-gap-min` (default 60), since each switch re-reads the context
+  uncached. `get` prints the recorded switch and the model on the newest assistant turn.
+- **The funnel pages a session's question, not the head of its report.** A NEEDS-INPUT report was cut
+  at its first 500 characters, so a long status report reached the operator without its question.
 - **`scripts/fleet_to_claude.py`: move one Codex session back to Claude Code.** Four stages
   (`prepare`, `cutover`, `engage`, `finalize`) over `claude_handoff.py` and `fleet_reg.promote`: read-only
   candidate on a fresh native UUID, project-tree clone with hash checks, park and close source and
