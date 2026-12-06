@@ -4,6 +4,16 @@ All notable changes to **hermes-fleet-manager**.
 
 ## [Unreleased]
 
+### Fixed
+- **A session idle at a bare prompt no longer reads WORKING forever.** A native Claude turn that ended
+  without an `end_turn` record (interrupted, or compacted after a question) never counted as complete,
+  so `fleet_state.py` reported `WORKING` indefinitely and the change-gated overwatch never woke to nudge
+  it. Such a turn now reads `IDLE` once the transcript has been quiet for `FLEET_ACTIVITY_WINDOW`
+  (default 180 s) and the pane shows no spinner. A spinner with a quiet transcript stays `WORKING`, and
+  an unreadable pane is no evidence, so it stays `WORKING` too. Spinner detection is one helper,
+  `fleet_input.pane_busy`, shared with `fleet_model.py`; it matches the newer spinner row that has no
+  "esc to interrupt" hint.
+
 ### Added
 - **`fleet_model.py`: switch one session's model between turns.** `set <session> <opus|sonnet|haiku>`
   types `/model` only into a session idle at an empty prompt, waits for Claude Code's confirmation, and

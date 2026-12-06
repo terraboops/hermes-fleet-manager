@@ -42,6 +42,11 @@ class Idle(unittest.TestCase):
     def test_no_prompt_marker_is_not_idle(self):
         self.assertFalse(fm.idle("just some output"))
 
+    def test_busy_detection_is_the_one_shared_pane_helper(self):
+        # The state monitor and the model switcher must read a spinner the same way.
+        import fleet_input
+        self.assertIs(fm.pane_busy, fleet_input.pane_busy)
+
 
 class RestoreDefault(unittest.TestCase):
     def test_restores_absent_and_present(self):

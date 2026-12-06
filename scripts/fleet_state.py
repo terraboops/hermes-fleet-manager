@@ -372,7 +372,8 @@ def fingerprint(sess, heartbeat=0):
     if entry and entry.get('profile') == 'work' and fleet_transcript._provider(entry) == 'claude':
         from pathlib import Path
         import fleet_activity
-        detail = fleet_activity.inspect_entry(entry, transcript_of(sess), Path(os.path.abspath(__file__)).parent)
+        detail = fleet_activity.inspect_entry(entry, transcript_of(sess), Path(os.path.abspath(__file__)).parent,
+                                              quiet_after=ACTIVITY_WINDOW)
         state = {'WAITING_TOOL': 'WORKING', 'BUSY': 'WORKING', 'NEEDS_INPUT': 'NEEDS-INPUT'}.get(detail['state'], detail['state'])
         # Stable until a meaningful event or the one five-minute eligibility edge.
         result = f"{state}|native|{detail.get('last_meaningful_at')}|idle_due={int(detail.get('idle_eligible', False))}|{detail['reason']}"

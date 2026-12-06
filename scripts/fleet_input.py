@@ -35,6 +35,17 @@ BORDER_CHARS = set("─═━┄┈")            # box-drawing runs used as bord
 MENU_RE = re.compile(r"^\s*❯\s*\d+\s*[.)]\s")   # a numbered option, i.e. a menu, not input
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DIM = "\x1b[2m"
+# A running turn shows a spinner row: a glyph, a capitalised gerund ending in an ellipsis,
+# then "(<elapsed>". Newer builds dropped "esc to interrupt" from it
+# ("✢ Embellishing… (2m 9s · ↓ 3.9k tokens)"), so the SHAPE is what is matched. A finished
+# turn renders "✻ Worked for 2m 9s" (no ellipsis) and does not match.
+BUSY_RE = re.compile(r"esc to interrupt|^\s*\S\s+[A-Z][a-z]+…\s+\(\d", re.I | re.M)
+
+
+def pane_busy(text):
+    """True when the pane's live region (its last 12 non-blank rows) shows a running turn."""
+    rows = [l for l in text.splitlines() if l.strip()]
+    return bool(BUSY_RE.search("\n".join(rows[-12:])))
 
 
 def run(*args):
@@ -136,6 +147,7 @@ def read_input(session):
         cy = len(rows) - 1
     out = {"session": session}
     out.update(parse_input(rows, cy))
+    out["busy"] = pane_busy("\n".join(rows))
     # Ghost text is the composer's SUGGESTED prompt drawn on an EMPTY composer: it holds
     # visible text, so `empty` is false, but it is not anything a person typed.
     if not out.get("box_found"):

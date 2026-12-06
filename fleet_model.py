@@ -15,13 +15,13 @@ because every switch makes the next request re-read the whole context uncached.
 import argparse, json, os, re, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, os.path.join(HERE, "scripts"))
+from fleet_input import pane_busy  # noqa: E402  one spinner reader, shared with the state monitor
+
 STATE_DIR = os.path.expanduser("~/.hermes/scripts/cc-watch")
 MODELS_FILE = os.path.join(STATE_DIR, "fleet_models.json")
 REG = os.path.join(STATE_DIR, "fleet_registry.json")
 ALIASES = ("opus", "sonnet", "haiku")
-# A running turn shows a spinner line: a glyph, a gerund ending in an ellipsis, then "(<elapsed>".
-# Newer builds dropped "esc to interrupt" from it, so the shape is what we match.
-BUSY = re.compile(r"esc to interrupt|^\s*\S\s+[A-Z][a-z]+…\s+\(\d", re.I | re.M)
 CONFIRM = re.compile(r"set model to", re.I)
 
 
@@ -65,8 +65,7 @@ def composer_empty(text):
 
 
 def idle(text):
-    tail = "\n".join(text.splitlines()[-12:])
-    return not BUSY.search(tail) and composer_empty(text)
+    return not pane_busy(text) and composer_empty(text)
 
 
 def transcript_model(e):

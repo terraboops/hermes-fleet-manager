@@ -2,12 +2,16 @@
 """Read-only native Claude activity; idle is not a tool timeout."""
 import datetime
 import json
+import os
 import re
 import time
 from pathlib import Path
 
 IDLE_AFTER = 300
 STALE_TOOL_AFTER = 1800  # diagnostic only; never cancels a tool
+# How long the transcript must be quiet before an unfinished turn with no spinner reads idle.
+# Shares the monitor's activity-window knob so one setting moves both.
+QUIET_AFTER = float(os.environ.get('FLEET_ACTIVITY_WINDOW', '180'))
 
 
 def epoch(value):
@@ -21,7 +25,8 @@ def epoch(value):
 
 def classify(records, *, now, alive, supervised=False, approval=False,
              child_pids=(), truncated=False, idle_after=IDLE_AFTER,
-             stale_tool_after=STALE_TOOL_AFTER, process_started_at=None):
+             stale_tool_after=STALE_TOOL_AFTER, process_started_at=None,
+             pane_busy=None, quiet_after=QUIET_AFTER):
     pending, background = {}, set()
     background_started = {}
     completed = last = None
@@ -85,6 +90,13 @@ def classify(records, *, now, alive, supervised=False, approval=False,
         state, reason = 'WAITING_TOOL', 'unmatched tool call, background task, or live child process'
     elif completed is not None:
         state, reason = 'IDLE', 'native assistant turn completed; no outstanding tools'
+    elif pane_busy is False and last is not None and now - last >= quiet_after:
+        # A turn can end with no end_turn record (interrupted, or compacted after a
+        # question). The transcript alone then never completes it and the session would
+        # read busy forever. No spinner in the pane plus a quiet transcript is idle.
+        # An unreadable pane (None) is no evidence, so it stays busy.
+        completed = last
+        state, reason = 'IDLE', 'native turn has no completion; transcript quiet and no spinner'
     else:
         state, reason = 'BUSY', 'native turn has no verified completion'
     idle_seconds = max(0, now - completed) if state == 'IDLE' else None
@@ -98,7 +110,7 @@ def classify(records, *, now, alive, supervised=False, approval=False,
             'stale_tool_after_seconds': stale_tool_after}
 
 
-def inspect_entry(entry, path, runtime):
+def inspect_entry(entry, path, runtime, quiet_after=QUIET_AFTER):
     import fleet_input
     import fleet_reset
     home = Path(entry.get('config_dir', '')).expanduser()
@@ -134,7 +146,8 @@ def inspect_entry(entry, path, runtime):
     result = classify(records, now=time.time(), alive=len(native) == 1,
                       supervised=supervised, approval=bool(info.get('menu')),
                       child_pids=children, truncated=truncated,
-                      process_started_at=native[0].get('startedAt', 0) / 1000 if len(native) == 1 else None)
+                      process_started_at=native[0].get('startedAt', 0) / 1000 if len(native) == 1 else None,
+                      pane_busy=info.get('busy'), quiet_after=quiet_after)
     result.update(session=entry['name'], supervised=supervised)
     return result
 
