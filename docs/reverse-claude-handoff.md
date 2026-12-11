@@ -26,6 +26,19 @@ Promotion remains the separate existing `fleet_reg.py promote` transaction, afte
 all runbook gates. Its scoped rollback restores the saved parked source row; the
 pre-park original row in the handoff plan remains separately preserved.
 
+The `fleet_to_claude.py` wrapper also makes a workspace backup during `prepare`.
+`finalize` requires matching source, candidate, promotion, published registry and
+engagement-proof identities before it changes jobs or registry state. Backups live
+in per-migration mode-0700 directories under the user's mode-0700 `~/.hermes`.
+After all completion checks pass, finalize durably records completion, then
+quarantines and removes the backup using directory-relative operations. The receipt
+binds the backup to the bundle, source and verified candidate; the completion record
+binds the receipt. Missing or mismatched receipts and cleanup errors fail finalize;
+backups are retained on failures before completion. After a cleanup interruption,
+rerun finalize to resume cleanup, including a partially removed quarantine. Older
+backups without the bound receipt require manual handling. Copies include caches and build output; ignored or
+generated-looking directories may contain unrecoverable local work.
+
 Tests:
 
 ```sh

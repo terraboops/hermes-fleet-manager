@@ -20,6 +20,9 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import stat
+import tempfile
 import subprocess
 import sys
 import time
@@ -29,6 +32,7 @@ RT = pathlib.Path(os.path.expanduser('~/.hermes/scripts/cc-watch'))
 for p in (str(RT), str(HERE)):
     if p not in sys.path:
         sys.path.insert(0, p)
+BACKUP_PARENT = pathlib.Path(os.path.expanduser('~/.hermes'))
 JOBS = pathlib.Path(os.path.expanduser('~/.hermes/cron/jobs.json'))
 FOCUS_START = 'ALREADY DECIDED - do NOT re-ask these:\n'
 FOCUS_END = '\nEACH RUN:'
@@ -59,6 +63,24 @@ def _save(root, name, obj):
     (root / name).write_text(json.dumps(obj, indent=2, default=str))
 
 
+def _durable_save(root, name, obj):
+    fd, tmp = tempfile.mkstemp(prefix='.complete-', dir=root)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(obj, f, indent=2, default=str)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, root / name)
+        d = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(d)
+        finally:
+            os.close(d)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
 def _jobs_for(entry):
     jobs = json.loads(JOBS.read_text())['jobs']
     return [j for j in jobs if entry['name'] in json.dumps(j) or (entry.get('uuid') and entry['uuid'] in json.dumps(j))]
@@ -66,6 +88,112 @@ def _jobs_for(entry):
 
 def _live(name):
     return subprocess.run(['tmux', 'has-session', '-t', '=' + name], capture_output=True).returncode == 0
+
+
+def _private_fd(path, expected=None, dir_fd=None):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(path, flags, dir_fd=dir_fd)
+    st = os.fstat(fd)
+    if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid()
+            or stat.S_IMODE(st.st_mode) != 0o700
+            or (expected is not None and (st.st_dev, st.st_ino) != expected)):
+        os.close(fd)
+        raise ValueError('private directory ownership, mode, or identity mismatch')
+    return fd
+
+
+def _backup_receipt(bundle):
+    receipt = json.loads((bundle / 'workspace-backup.json').read_text())
+    name = receipt['directory']
+    if not isinstance(name, str) or not name.startswith('migration-') or pathlib.Path(name).name != name:
+        raise ValueError('invalid backup directory')
+    st = bundle.stat()
+    candidate = json.loads((bundle / 'candidate.json').read_text())
+    if (receipt['bundle_device'], receipt['bundle_inode']) != (st.st_dev, st.st_ino) or receipt['candidate_uuid'] != candidate['uuid'] or receipt['source_uuid'] != candidate['source_provenance']['session_id']:
+        raise ValueError('backup transaction identity mismatch')
+    return receipt
+
+
+def _backup_path(bundle):
+    receipt = _backup_receipt(bundle)
+    return BACKUP_PARENT / receipt['directory'] / 'workspace'
+
+
+def _empty_fd(fd):
+    for name in os.listdir(fd):
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(st.st_mode):
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            try:
+                if not os.path.samestat(st, os.fstat(child)):
+                    raise ValueError('directory changed during cleanup')
+                _empty_fd(child)
+            finally:
+                os.close(child)
+            os.rmdir(name, dir_fd=fd)
+        else:
+            os.unlink(name, dir_fd=fd)
+
+
+def _remove_backup(bundle, preflight=False):
+    # All rename and deletion operations are relative to held, private directory fds.
+    # A substituted migration directory or workspace is never removed.
+    try:
+        r = _backup_receipt(bundle)
+        parent = _private_fd(BACKUP_PARENT)
+        try:
+            try:
+                private = _private_fd(r['directory'], (r['directory_device'], r['directory_inode']), parent)
+            except FileNotFoundError:
+                if preflight:
+                    raise
+                return
+            try:
+                try:
+                    before = os.stat('workspace', dir_fd=private, follow_symlinks=False)
+                    name = 'workspace'
+                except FileNotFoundError:
+                    try:
+                        before = os.stat('quarantine', dir_fd=private, follow_symlinks=False)
+                        name = 'quarantine'
+                    except FileNotFoundError:
+                        if preflight:
+                            raise
+                        before = None
+                if before is None:
+                    pass
+                elif (not stat.S_ISDIR(before.st_mode) or before.st_uid != os.getuid()
+                        or (before.st_dev, before.st_ino) != (r['device'], r['inode'])):
+                    raise ValueError('workspace backup identity mismatch')
+                elif preflight:
+                    if name != 'workspace':
+                        raise ValueError('backup already quarantined')
+                    return
+                elif name == 'workspace':
+                    try:
+                        os.stat('quarantine', dir_fd=private, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise ValueError('quarantine already exists')
+                    os.rename('workspace', 'quarantine', src_dir_fd=private, dst_dir_fd=private)
+                if before is not None:
+                    fd = os.open('quarantine', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=private)
+                    try:
+                        moved = os.fstat(fd)
+                        if (moved.st_dev, moved.st_ino) != (r['device'], r['inode']):
+                            raise ValueError('quarantined backup identity mismatch')
+                        _empty_fd(fd)
+                    finally:
+                        os.close(fd)
+                    os.rmdir('quarantine', dir_fd=private)
+            finally:
+                os.close(private)
+            os.rmdir(r['directory'], dir_fd=parent)
+        finally:
+            os.close(parent)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit('workspace backup cleanup refused or failed: ' + str(exc)) from exc
 
 
 def prepare(a):
@@ -85,10 +213,22 @@ def prepare(a):
                                          json.loads(pathlib.Path(a.facts_file).read_text()), str(fleet_reg.REG))
     git = subprocess.run(['git', '-C', str(cwd), 'status', '--porcelain', '-z'], capture_output=True)
     (bundle / 'git-before.bin').write_bytes(git.stdout)
-    backup = bundle.parent / (bundle.name + '-workspace-backup')
-    if backup.exists():
-        raise SystemExit('workspace backup already exists: ' + str(backup))
+    if (bundle / 'workspace-backup.json').exists():
+        raise SystemExit('workspace backup receipt already exists')
+    parent_fd = _private_fd(BACKUP_PARENT)
+    try:
+        private = pathlib.Path(tempfile.mkdtemp(prefix='migration-', dir=BACKUP_PARENT))
+        private_stat = private.lstat()
+    finally:
+        os.close(parent_fd)
+    backup = private / 'workspace'
     subprocess.run(['cp', '-cR', str(cwd), str(backup)], check=True)
+    backup_stat = backup.lstat()
+    _save(bundle, 'workspace-backup.json', {'directory': private.name,
+          'directory_device': private_stat.st_dev, 'directory_inode': private_stat.st_ino,
+          'device': backup_stat.st_dev, 'inode': backup_stat.st_ino,
+          'bundle_device': bundle.stat().st_dev, 'bundle_inode': bundle.stat().st_ino,
+          'source_uuid': src['uuid'], 'candidate_uuid': plan['target']['uuid']})
     checks = []
     for item in git.stdout.split(b'\0'):
         if not item:
@@ -141,7 +281,7 @@ def cutover(a):
         raise SystemExit('source not quiescent: ' + state.strip())
     _save(T, 'source-state.json', {'state': state})
     cwd = pathlib.Path(src['cwd'])
-    backup = bundle.parent / (bundle.name + '-workspace-backup')
+    backup = _backup_path(bundle)
     git = subprocess.run(['git', '-C', str(cwd), 'status', '--porcelain', '-z'], capture_output=True)
     checks = []
     for item in git.stdout.split(b'\0'):
@@ -206,6 +346,14 @@ def cutover(a):
 def engage(a):
     import fleet_reg
     import fleet_input
+    T = pathlib.Path(a.bundle).expanduser() / 'cutover'
+    for name in ('engagement-proof.json', 'rc-consumed-proof.json'):
+        (T / name).unlink(missing_ok=True)
+    d = os.open(T, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(d)
+    finally:
+        os.close(d)
     e = _entry(fleet_reg, a.name)
     if e.get('provider') != 'claude':
         raise SystemExit('entry is not on claude')
@@ -242,7 +390,6 @@ def engage(a):
         raise SystemExit('tool gate failed: ' + json.dumps([x['name'] for x in good]))
     if not all(r.get('sessionId') == e['uuid'] and r.get('cwd') == e['cwd'] for r in seg):
         raise SystemExit('identity/cwd mismatch in segment')
-    _save(T, 'engagement-proof.json', {'passed': True, 'uuid': e['uuid'], 'final': finals[-1], 'tools': good})
     print(json.dumps(finals[-1]['message']['content'])[:1500], flush=True)
     inp = fleet_input.read_input(e['name'])
     if not (inp.get('box_found') and inp.get('empty') and not inp.get('menu')):
@@ -266,6 +413,7 @@ def engage(a):
         time.sleep(.5)
     _save(T, 'rc-consumed-proof.json', {'uuid': e['uuid'], 'remote_url': urls[-1], 'browser_access': 'unverified'})
     _cmd(['tmux', 'send-keys', '-t', '=' + e['name'] + ':', 'Escape'])
+    _durable_save(T, 'engagement-proof.json', {'passed': True, 'uuid': e['uuid'], 'final': finals[-1], 'tools': good, 'remote_url': urls[-1]})
     print('RC', urls[-1])
 
 
@@ -274,15 +422,86 @@ def finalize(a):
     import fleet_overwatch
     e = _entry(fleet_reg, a.name)
     T = pathlib.Path(a.bundle).expanduser() / 'cutover'
-    if not json.loads((T / 'engagement-proof.json').read_text())['passed']:
-        raise SystemExit('engagement not proven')
+    try:
+        proof = json.loads((T / 'engagement-proof.json').read_text())
+        source = json.loads((T / 'source-before.json').read_text())
+        published = json.loads((T / 'published-row.json').read_text())
+        candidate = json.loads((T.parent / 'candidate.json').read_text())
+        promotion = json.loads((T / 'promotion' / 'promotion.json').read_text())
+        src = promotion['source']
+        target = promotion['target']
+        source_id = source['uuid']
+        target_id = e['uuid']
+        valid = (isinstance(source_id, str) and bool(source_id)
+                 and isinstance(target_id, str) and bool(target_id)
+                 and source_id != target_id
+                 and source['name'] == src['name'] == e['name'] == a.name
+                 and source['uuid'] == src['uuid']
+                 and source['provider'] == src['provider'] == 'codex'
+                 and target['name'] == published['name'] == e['name']
+                 and target['uuid'] == published['uuid'] == candidate['uuid'] == target_id
+                 and target['provider'] == published['provider'] == candidate['provider'] == e['provider'] == 'claude'
+                 and candidate['source_provenance']['session_id'] == source_id
+                 and proof['passed'] is True and proof['uuid'] == target_id
+                 and isinstance(proof['remote_url'], str)
+                 and re.fullmatch(r'https://claude.ai/code/session_[A-Za-z0-9]+', proof['remote_url']) is not None
+                 and os.path.realpath(promotion['registry']) == os.path.realpath(fleet_reg.REG))
+        if not valid:
+            raise ValueError('identity mismatch')
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit('finalize identity/proof not established: ' + str(exc)) from exc
+    complete = T / 'COMPLETE.json'
+    try:
+        receipt_hash = hashlib.sha256((T.parent / 'workspace-backup.json').read_bytes()).hexdigest()
+        _backup_receipt(T.parent)
+        if complete.exists():
+            recorded = json.loads(complete.read_text())
+            if (recorded['backup_receipt_sha256'] != receipt_hash or recorded['entry']['uuid'] != target_id
+                    or recorded['source_uuid'] != source_id):
+                raise ValueError('completion record mismatch')
+            # A prior attempt may have failed after replace but before directory fsync.
+            with complete.open('rb') as f:
+                os.fsync(f.fileno())
+            d = os.open(T, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(d)
+            finally:
+                os.close(d)
+            _remove_backup(T.parent)
+            print(a.name, 'COMPLETE', target_id, '(cleanup resumed)')
+            return
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SystemExit('finalize backup transaction not established: ' + str(exc)) from exc
+    _remove_backup(T.parent, preflight=True)
     old = json.loads((T / 'jobs-before.json').read_text())
-    was_up = json.loads((T / 'source-before.json').read_text()).get('desired') == 'up'
+    was_up = source.get('desired') == 'up'
+    before = json.loads((T / 'armed-before.json').read_text())
     for j in old:
         if j.get('name', '').endswith('-overwatch'):
             focus = extract_focus(j['prompt']) + '\n' + (a.focus_note or '')
-            fleet_overwatch.refresh_paused(e['name'], focus.strip())
-        if j.get('enabled'):
+            focus = focus.strip()
+            armed = json.loads((RT / 'overwatch/armed.json').read_text())
+            if armed.get(e['name']) != before.get(e['name']) or not isinstance(armed.get(e['name']), dict) or armed[e['name']].get('name') != j['name']:
+                raise SystemExit('overwatch ownership mismatch')
+            rows = json.loads(JOBS.read_text())['jobs']
+            matches = [x for x in rows if x.get('id') == j['id'] and x.get('name') == j['name']]
+            if len(matches) != 1:
+                raise SystemExit('overwatch job identity mismatch')
+            current = matches[0]
+            receipt_file = T / ('overwatch-refresh-' + hashlib.sha256(j['id'].encode()).hexdigest() + '.json')
+            if receipt_file.exists():
+                receipt = json.loads(receipt_file.read_text())
+                if receipt != {'id': j['id'], 'focus': focus, 'prompt': current['prompt']}:
+                    raise SystemExit('overwatch refresh receipt mismatch')
+            else:
+                if current.get('enabled') or current.get('state') != 'paused':
+                    raise SystemExit('overwatch not paused and no refresh receipt')
+                if fleet_overwatch.refresh_paused(e['name'], focus) != j['id']:
+                    raise SystemExit('overwatch refresh job mismatch')
+                current = next(x for x in json.loads(JOBS.read_text())['jobs'] if x['id'] == j['id'])
+                _durable_save(T, receipt_file.name, {'id': j['id'], 'focus': focus, 'prompt': current['prompt']})
+        current = next(x for x in json.loads(JOBS.read_text())['jobs'] if x['id'] == j['id'])
+        if j.get('enabled') and not current.get('enabled'):
             _cmd(['hermes', 'cron', 'resume', j['id']])
     now = json.loads(JOBS.read_text())['jobs']
     after = [next(x for x in now if x['id'] == j['id']) for j in old]
@@ -302,9 +521,12 @@ def finalize(a):
     if pub['provider'] != 'claude' or pub['uuid'] != e['uuid'] or pub['desired'] != ('up' if was_up else 'parked'):
         raise SystemExit('published row readback mismatch')
     _save(T, 'jobs-after.json', after)
-    _save(T, 'COMPLETE.json', {'at': datetime.datetime.now().astimezone().isoformat(), 'entry': pub,
-                               'watch_ids': [j['id'] for j in after]})
+    _durable_save(T, 'COMPLETE.json', {'at': datetime.datetime.now().astimezone().isoformat(), 'entry': pub,
+                  'source_uuid': source_id, 'backup_receipt_sha256': receipt_hash,
+                  'watch_ids': [j['id'] for j in after]})
+    _remove_backup(T.parent)
     print(a.name, 'COMPLETE', pub['uuid'], 'desired=' + pub['desired'])
+    print('Workspace backup removed after verification.')
 
 
 def main(argv=None):
