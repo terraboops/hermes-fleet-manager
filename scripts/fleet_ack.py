@@ -460,7 +460,14 @@ def main():
                        capture_output=True, text=True, env=env)
     out = (r.stdout + r.stderr).strip()
     os.unlink(tmp)
-    if 'LANDED' not in out and 'UNCERTAIN' not in out:
+    # Only dispatcher verdict lines on stdout count as successful receipts. The
+    # logs (and negative verdicts such as NOT-LANDED) can contain that word too.
+    landed = r.returncode == 0 and any(
+        line in ('LANDED', 'LANDED-RETRY', 'LANDED-PARKED-COMMITTED')
+        or re.fullmatch(r'LANDED DISPATCH-[A-Za-z0-9_.-]+-[0-9]{10,}', line)
+        for line in (r.stdout or '').splitlines()
+    )
+    if not landed and 'UNCERTAIN' not in out:
         if ack_id:
             subprocess.run([sys.executable, WATCH, 'watch', 'ack-cancel', '--id', ack_id],
                            capture_output=True)
